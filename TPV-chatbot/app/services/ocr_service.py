@@ -1,6 +1,8 @@
 import os
+import io
 import re
 import time
+import base64
 import logging
 from pathlib import Path
 from PIL import Image
@@ -17,11 +19,10 @@ OUTPUT_DIR = "./data/md_dir"
 class OCRService:
     def __init__(self, model_name=MODEL_NAME):
         """
-        Khởi tạo vLLM cho LightOnOCR.
-        Dùng llm.generate() với raw prompt — KHÔNG dùng llm.chat()
-        vì LightOnOCR không phải chat model.
+        vLLM 0.14.x — dùng llm.chat() với image_url format.
+        (llm.generate() + raw prompt chỉ hoạt động đúng từ vLLM 0.15+)
         """
-        print("--- Initializing vLLM OCR Engine ---")
+        print("--- Initializing vLLM OCR Engine (v0.14 compat) ---")
 
         self.llm = LLM(
             model=model_name,
@@ -35,16 +36,16 @@ class OCRService:
         )
 
         self.sampling_params = SamplingParams(
-            temperature=0.2,
+            temperature=0.1,                   # Thấp hơn → ít hallucinate
             top_p=0.9,
             max_tokens=4096,
-            stop_token_ids=[151643, 151645],   # EOS tokens cho Qwen-based models
-            repetition_penalty=1.35,           # Ngăn model lặp text vô tận
+            stop_token_ids=[151643, 151645],   # EOS tokens — ngăn generate vô tận
+            repetition_penalty=1.35,           # Ngăn lặp text
         )
 
     @staticmethod
     def _resize_image(pil_image, max_dim=1536):
-        """Resize ảnh để tăng tốc inference, giữ chất lượng chữ."""
+        """Resize ảnh để giảm thời gian encode + inference."""
         w, h = pil_image.size
         if max(w, h) <= max_dim:
             return pil_image
@@ -53,31 +54,44 @@ class OCRService:
 
     @staticmethod
     def _remove_repetition(text, min_repeat_len=5, max_repeats=3):
-        """Loại bỏ đoạn text bị lặp do model hallucinate."""
         pattern = re.compile(
             r'(.{' + str(min_repeat_len) + r',}?)\1{' + str(max_repeats) + r',}'
         )
         return pattern.sub(r'\1', text)
 
     def _ocr_single_image(self, pil_image) -> str:
-        """OCR một ảnh PIL bằng llm.generate() + raw vision prompt."""
+        """OCR một ảnh — dùng llm.chat() compatible với vLLM 0.14."""
         processed = self._resize_image(pil_image)
 
-        prompt = "<|vision_start|><|image_pad|><|vision_end|>"
-        inputs = {
-            "prompt": prompt,
-            "multi_modal_data": {"image": processed},
-        }
+        # Encode PIL → base64 data URI
+        buf = io.BytesIO()
+        processed.save(buf, format="PNG")
+        b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+        image_uri = f"data:image/png;base64,{b64}"
 
-        outputs = self.llm.generate([inputs], sampling_params=self.sampling_params)
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": image_uri}},
+                    {"type": "text", "text": "Extract all text from this document and convert to markdown format."},
+                ],
+            }
+        ]
+
+        outputs = self.llm.chat(
+            messages=messages,
+            sampling_params=self.sampling_params,
+            use_tqdm=False,
+        )
+
         text = outputs[0].outputs[0].text.strip()
-
         text = text.replace("<|im_start|>", "").replace("<|im_end|>", "")
         text = self._remove_repetition(text)
         return text
 
     def process_file(self, file_path):
-        """Xử lý một file PDF → lưu kết quả markdown."""
+        """Xử lý PDF → markdown."""
         file_path = Path(file_path)
         output_path = Path(OUTPUT_DIR) / (file_path.stem + ".md")
         output_path.parent.mkdir(parents=True, exist_ok=True)
