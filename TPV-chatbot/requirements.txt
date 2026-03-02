@@ -141,3 +141,5 @@ uvicorn
 qdrant_client
 sentence_transformers
 vllm
+pypdfium2
+langchain_experimental
